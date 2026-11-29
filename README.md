@@ -42,6 +42,26 @@ npx hardhat test
 npx hardhat coverage    # line/branch coverage report -> coverage/index.html
 ```
 
+## Tests
+
+| File                                  | What it covers                                                                               |
+|---------------------------------------|----------------------------------------------------------------------------------------------|
+| `test/FractionalVault.test.js`        | Baseline vault: fractionalize, redeem, ERC-721 receiver hook                                  |
+| `test/BuyoutVault.test.js`            | Reserve voting, flash-loan resistance, auction, claims, holdouts, edge cases (re-entrancy, rounding dust, deadline boundaries, hostile bidders/holders) |
+| `test/BuyoutVault.invariants.test.js` | Seeded random action sequences (8 seeds x 100 steps); checks the invariants below after every step |
+
+Invariants checked after every random step:
+
+1. The holders' balances add up to `totalSupply()`.
+2. The vault's ETH equals exactly what it owes: the current bid (during the auction) or `claimPool` (after the sale), plus pending refunds.
+3. The NFT is in the vault while `Active`/`Auction`, and with the winner once `Sold`.
+4. `reservePrice()` equals the share-weighted average recomputed independently in JavaScript.
+5. Voting shares never exceed the supply.
+6. `claimPool` never increases after the sale.
+
+At the end of each run everyone claims and withdraws, and the vault must hold no shares and no ETH.
+The generator is seeded (mulberry32), so a failing seed always reproduces.
+
 ## Continuous integration
 
 `.github/workflows/test.yml` runs on every push and pull request: install, compile, test, coverage,

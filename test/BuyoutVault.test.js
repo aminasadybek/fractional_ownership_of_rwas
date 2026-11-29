@@ -1,6 +1,12 @@
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
-const { loadFixture, mine, time } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
+const {
+  loadFixture,
+  mine,
+  time,
+  impersonateAccount,
+  setBalance,
+} = require("@nomicfoundation/hardhat-toolbox/network-helpers");
 
 const TOTAL_SHARES = ethers.parseUnits("1000", 18);
 const shares = (n) => ethers.parseUnits(String(n), 18);
@@ -71,12 +77,41 @@ describe("BuyoutVault", function () {
           ["safeTransferFrom(address,address,uint256)"](alice.address, await vault.getAddress(), 1)
       ).to.be.revertedWithCustomError(vault, "UnsolicitedTransfer");
     });
+
+    it("the receiver hook rejects a call that claims to come from the vault but does not", async function () {
+      const { vault, alice } = await loadFixture(activeFixture);
+      // Right operator and token id, but the caller is not the asset contract.
+      await expect(
+        vault.connect(alice).onERC721Received(await vault.getAddress(), alice.address, 0, "0x")
+      ).to.be.revertedWithCustomError(vault, "UnsolicitedTransfer");
+    });
+
+    it("the receiver hook rejects a different token id from the asset contract", async function () {
+      const { assetToken, vault, alice } = await loadFixture(activeFixture);
+      const assetAddress = await assetToken.getAddress();
+      await impersonateAccount(assetAddress);
+      await setBalance(assetAddress, eth(1));
+      const asAsset = await ethers.getSigner(assetAddress);
+
+      await expect(
+        vault.connect(asAsset).onERC721Received(await vault.getAddress(), alice.address, 1, "0x")
+      ).to.be.revertedWithCustomError(vault, "UnsolicitedTransfer");
+    });
   });
 
   describe("reserve-price voting", function () {
     it("cannot vote before the asset is fractionalized", async function () {
       const { vault, alice } = await loadFixture(deployFixture);
       await expect(vault.connect(alice).setReservePrice(eth(10))).to.be.revertedWithCustomError(vault, "WrongState");
+    });
+
+    it("a vote from an address with no shares is recorded but adds no weight", async function () {
+      const { vault, alice, carol } = await loadFixture(activeFixture);
+      await vault.connect(alice).setReservePrice(eth(10));
+      await vault.connect(carol).setReservePrice(eth(99)); // Carol holds nothing
+
+      expect(await vault.reservePriceOf(carol.address)).to.equal(eth(99));
+      expect(await vault.reservePrice()).to.deep.equal([eth(10), TOTAL_SHARES]);
     });
 
     it("emits ReservePriceSet and records the vote", async function () {
@@ -380,6 +415,144 @@ describe("BuyoutVault", function () {
         await vault.connect(bob).transfer(carol.address, shares(400));
 
         await expect(vault.connect(carol).claim()).to.changeEtherBalance(carol, eth("5.6"));
+      });
+    });
+
+    describe("edge cases", function () {
+      it("accepts exactly the reserve, and records an overpayment as the bid", async function () {
+        const { vault, carol } = await loadFixture(votedFixture);
+        await vault.connect(carol).startBuyout({ value: eth(15) }); // reserve is 14
+        expect(await vault.bid()).to.equal(eth(15));
+      });
+
+      it("accepts an outbid of exactly minNextBid()", async function () {
+        const { vault, alice } = await loadFixture(auctionFixture);
+        await vault.connect(alice).outbid({ value: await vault.minNextBid() });
+        expect(await vault.bidder()).to.equal(alice.address);
+      });
+
+      it("the current bidder can raise their own bid; the old bid becomes a refund", async function () {
+        const { vault, carol } = await loadFixture(auctionFixture);
+        await vault.connect(carol).outbid({ value: eth("14.7") });
+
+        expect(await vault.bidder()).to.equal(carol.address);
+        expect(await vault.bid()).to.equal(eth("14.7"));
+        expect(await vault.pendingRefunds(carol.address)).to.equal(eth(14));
+      });
+
+      it("refunds from several beaten bids add up and are paid in one withdrawal", async function () {
+        const { vault, alice, bob, carol } = await loadFixture(auctionFixture); // Carol 14
+        await vault.connect(alice).outbid({ value: eth("14.7") });
+        await vault.connect(carol).outbid({ value: eth(16) });
+        await vault.connect(bob).outbid({ value: eth("16.8") });
+
+        expect(await vault.pendingRefunds(carol.address)).to.equal(eth(30));
+        await expect(vault.connect(carol).withdrawRefund()).to.changeEtherBalance(carol, eth(30));
+      });
+
+      it("a bid with exactly 15 minutes left does not extend the deadline", async function () {
+        const { vault, alice } = await loadFixture(auctionFixture);
+        const deadline = await vault.auctionEnd();
+        await time.setNextBlockTimestamp(deadline - 900n);
+
+        await vault.connect(alice).outbid({ value: eth(15) });
+        expect(await vault.auctionEnd()).to.equal(deadline);
+      });
+
+      it("a bid with 14:59 left extends the deadline to now + 15 minutes", async function () {
+        const { vault, alice } = await loadFixture(auctionFixture);
+        const deadline = await vault.auctionEnd();
+        await time.setNextBlockTimestamp(deadline - 899n);
+
+        await vault.connect(alice).outbid({ value: eth(15) });
+        expect(await vault.auctionEnd()).to.equal(deadline + 1n);
+      });
+
+      it("end() works exactly at the deadline but not one second before", async function () {
+        const { vault } = await loadFixture(auctionFixture);
+        const deadline = await vault.auctionEnd();
+
+        await time.setNextBlockTimestamp(deadline - 1n);
+        await expect(vault.end()).to.be.revertedWithCustomError(vault, "AuctionNotOver").withArgs(deadline);
+
+        await time.setNextBlockTimestamp(deadline);
+        await expect(vault.end()).to.emit(vault, "BuyoutEnded");
+      });
+
+      it("a holder can win the buyout and gets their own share of the price back", async function () {
+        const { assetToken, vault, alice } = await loadFixture(votedFixture);
+        await vault.connect(alice).startBuyout({ value: eth(14) });
+        await time.increaseTo(await vault.auctionEnd());
+        await vault.end();
+
+        expect(await assetToken.ownerOf(0)).to.equal(alice.address);
+        // Alice owns 60%, so 8.4 of her 14 ETH comes back: her net cost is Bob's 5.6 ETH.
+        await expect(vault.connect(alice).claim()).to.changeEtherBalance(alice, eth("8.4"));
+      });
+
+      it("rounding dust goes to the last claimer and the vault ends at exactly zero", async function () {
+        const { assetToken, vault, alice, bob, carol } = await loadFixture(deployFixture);
+        await assetToken.connect(alice).approve(await vault.getAddress(), 0);
+        await vault.connect(alice).fractionalize(await assetToken.getAddress(), 0, 1000n); // 1000 raw units
+        await vault.connect(alice).transfer(bob.address, 333n);
+        await vault.connect(alice).transfer(carol.address, 333n); // Alice keeps 334
+        await vault.connect(alice).setReservePrice(10n);
+        await vault.connect(bob).setReservePrice(10n);
+        await mine();
+
+        await vault.connect(carol).startBuyout({ value: 10n }); // 10 wei cannot split evenly into thirds
+        await time.increaseTo(await vault.auctionEnd());
+        await vault.end();
+
+        await expect(vault.connect(alice).claim()).to.changeEtherBalance(alice, 3n); // 10 * 334 / 1000
+        await expect(vault.connect(bob).claim()).to.changeEtherBalance(bob, 3n); // 7 * 333 / 666
+        await expect(vault.connect(carol).claim()).to.changeEtherBalance(carol, 4n); // everything left
+        expect(await vault.claimPool()).to.equal(0);
+        expect(await ethers.provider.getBalance(await vault.getAddress())).to.equal(0);
+      });
+
+      it("a holder that rejects ETH keeps its shares; other holders are unaffected", async function () {
+        const { vault, alice, bob } = await loadFixture(soldFixture);
+        const hostile = await (await ethers.getContractFactory("HostileBidder")).deploy();
+        await vault.connect(alice).transfer(await hostile.getAddress(), shares(100));
+
+        await expect(hostile.claim(await vault.getAddress())).to.be.revertedWithCustomError(vault, "TransferFailed");
+        expect(await vault.balanceOf(await hostile.getAddress())).to.equal(shares(100));
+
+        await expect(vault.connect(bob).claim()).to.changeEtherBalance(bob, eth("5.6"));
+        await expect(vault.connect(alice).claim()).to.changeEtherBalance(alice, eth(7));
+        expect(await vault.claimPool()).to.equal(eth("1.4")); // the hostile holder's part stays reserved
+      });
+
+      it("claim() cannot be re-entered: the holder is paid exactly once", async function () {
+        const { vault, alice } = await loadFixture(soldFixture);
+        const claimer = await (await ethers.getContractFactory("ReentrantClaimer")).deploy(await vault.getAddress());
+        await vault.connect(alice).transfer(await claimer.getAddress(), shares(100));
+
+        await expect(claimer.claim()).to.changeEtherBalance(claimer, eth("1.4"));
+        expect(await claimer.timesPaid()).to.equal(1);
+        expect(await claimer.reentryFailed()).to.equal(true);
+        expect(await vault.balanceOf(await claimer.getAddress())).to.equal(0);
+      });
+
+      it("shares can move during the auction; claims follow the new balances", async function () {
+        const { vault, alice, bob } = await loadFixture(auctionFixture);
+        await vault.connect(alice).transfer(bob.address, shares(300)); // Alice 300, Bob 700
+        await expect(vault.connect(bob).setReservePrice(eth(1))).to.be.revertedWithCustomError(vault, "WrongState");
+
+        await time.increaseTo(await vault.auctionEnd());
+        await vault.end();
+        await expect(vault.connect(alice).claim()).to.changeEtherBalance(alice, eth("4.2"));
+        await expect(vault.connect(bob).claim()).to.changeEtherBalance(bob, eth("9.8"));
+      });
+
+      it("a beaten bidder can still withdraw after the sale", async function () {
+        const { vault, alice, carol } = await loadFixture(auctionFixture);
+        await vault.connect(alice).outbid({ value: eth(15) });
+        await time.increaseTo(await vault.auctionEnd());
+        await vault.end();
+
+        await expect(vault.connect(carol).withdrawRefund()).to.changeEtherBalance(carol, eth(14));
       });
     });
 
