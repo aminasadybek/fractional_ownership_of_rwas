@@ -6,6 +6,50 @@
 
 Fractional ownership of RWAs. Design a contract for fractional ownership of a high-value asset. Research the novel problems like governance among fractional owners, exit/liquidity, dispute resolution and prototype a solution to one.
 
+**What we built.** We prototyped a solution to the **exit/liquidity** problem. In the baseline vault
+(`FractionalVault`), the only way to get the asset back out is for one person to collect 100% of the shares,
+so a single unresponsive or unwilling owner blocks the exit forever. Our prototype (`BuyoutVault`) lets owners
+vote a share-weighted reserve price; once owners of 50% of the shares have voted, anyone can buy the whole asset
+at or above that price through a 7-day auction, and every owner later claims their pro-rata share of the ETH.
+
+**Result in one line.** With just 5% of owners unresponsive, 100 owners can exit through the baseline about
+0.6% of the time; through `BuyoutVault`, essentially always. The price is gas: with an equal split the votes
+make the buyout's critical path about 1.9x the baseline's gas at 100 owners, while with one large holder it is
+a constant ~342k gas.
+
+## Results
+
+### Exit despite unresponsive owners
+
+![Holdout simulation](figures/holdout_exit_probability.png)
+
+Each owner is unresponsive with probability *p* (lost keys, inactive, unreachable or refusing). The baseline
+exits only if all N respond, `(1 - p)^N`; the buyout exits if owners holding at least 50% respond. The
+baseline collapses as owners are added: at *p* = 1% and 100 owners it already fails 63% of the time. The
+buyout stays at 94% or more for every case with 2+ owners, and above 99% from 10 owners up.
+A **strategic** holdout is worse still for the baseline: one owner who refuses makes the exit impossible for
+any N, while the buyout is unaffected unless that owner alone holds 50%.
+Source: `scripts/holdout_simulation.py` -> `data/holdout_exit_probability.csv` (exact values, cross-checked
+by a seeded Monte Carlo; largest gap 0.003). Walkthrough: `notebooks/holdout_simulation.ipynb`.
+
+### Gas cost of the exit
+
+![Buyout vs baseline gas](figures/buyout_vs_baseline_exit_cost.png)
+
+| Owners | Baseline (all transfer + redeem) | Buyout, equal split (votes to quorum + auction) | Buyout, one owner holds 50% |
+|-------:|---------------------------------:|------------------------------------------------:|----------------------------:|
+| 10     | 384,642 gas, 10 owners act        | 791,834 gas, 5 owners vote                       | 342,016 gas, 1 owner votes   |
+| 100    | 3,060,222 gas, 100 owners act     | 5,805,418 gas, 50 owners vote                    | 342,016 gas, 1 owner votes   |
+
+With an **equal** split the buyout costs **more** gas than the baseline: each first vote costs ~111-140k
+gas (it writes two checkpoints), against ~30k for a plain transfer, and half the owners must vote. The buyout's
+advantage is not gas but **liveness**: it needs half the owners instead of all of them, and with concentrated
+ownership the cost before the buyer holds the asset is flat. The buyer's own cost (`startBuyout` + `end`) is
+202-213k gas for any N. The baseline numbers also leave out how owners get paid, which happens off-chain and
+unenforced; the buyout's claims settle the payment on-chain (each owner pays ~100-110k gas for their own claim,
+whenever they like). Source: `scripts/measure_gas.js` -> `data/buyout_exit_cost_vs_owners.csv`,
+`data/exit_cost_vs_owners.csv`.
+
 ## Repository layout
 
 | Folder       | What goes there                                                        |
@@ -21,7 +65,7 @@ Fractional ownership of RWAs. Design a contract for fractional ownership of a hi
 ## Requirements
 
 - Node.js 22 (LTS) and npm 10
-- Python 3.11+ (only for plotting)
+- Python 3.11+ (for the figures and the holdout simulation; Jupyter only if you want to open the notebook)
 
 Exact JavaScript dependency versions are pinned in `package.json` and `package-lock.json`.
 The Solidity compiler is pinned to **solc 0.8.28** (optimizer on, 200 runs, EVM `cancun`) in `hardhat.config.js`.
@@ -129,6 +173,45 @@ Design choices:
   On the way out, `redeem()` reverts if the redeemer is a contract that cannot receive ERC-721 tokens,
   so the asset cannot end up locked in such a contract.
 
+## Threat model
+
+| Threat | Mitigation in `BuyoutVault` | Status | Shown by |
+|--------|-----------------------------|--------|----------|
+| Flash-loan vote: borrow shares, vote a low price, start a buyout in the same transaction | Vote totals are checkpointed per block; `buyoutReserve()` reads the previous block | Mitigated | `FlashVoter` test ("shares borrowed for one transaction cannot move the reserve...") |
+| Lowball buyout while few owners have voted | 50% quorum before any buyout; anyone can outbid by 5% | Mitigated | "needs quorum", "requires a 5% raise" |
+| A majority votes a low reserve and forces the minority to sell cheap | Only outbidding; no bounds on votes | **Residual** | See *Limitations*. Fractional v1 bounded new votes relative to the current reserve |
+| Bidder contract rejects ETH so that outbidding it reverts | Refunds are credited and pulled with `withdrawRefund()`, never pushed | Mitigated | `HostileBidder` test ("a bidder that rejects ETH cannot block being outbid") |
+| Winner contract rejects the NFT so `end()` reverts forever, freezing everyone's ETH | `end()` uses `transferFrom`, not `safeTransferFrom` | Mitigated | `HostileBidder` test ("a winner that cannot receive ERC-721 cannot block settlement") |
+| Re-entrancy in `claim()` to be paid twice | Shares burned and `claimPool` reduced before ETH is sent | Mitigated | `ReentrantClaimer` test ("claim() cannot be re-entered") |
+| Last-second sniping | A bid in the last 15 minutes extends the deadline to now + 15 minutes | Mitigated | deadline-extension tests |
+| Holdout: an owner who never acts blocks the exit | No step needs every owner; their ETH waits in the vault | Mitigated | "a holdout with one share cannot block the exit"; holdout simulation |
+| NFT sent to the vault by mistake gets stuck | `onERC721Received` accepts only the token `fractionalize()` pulls in | Mitigated | receiver-hook tests |
+| Rounding leaves ETH stuck or overpays | Each claim is pro-rata of what is left; the last claimer gets the dust | Mitigated | "rounding dust..." test; invariant I2 |
+| The on-chain token does not guarantee the physical asset (custodian fraud, unpaid taxes, legal title) | None on-chain; needs a legal wrapper and custodian/attestation | **Out of scope** | See RealT under *Related work* |
+| A holder's vote stays attached after they sell all shares and later re-buy | Documented behaviour; they can change or withdraw it | Accepted | "a voter who receives shares later counts them at their existing vote" |
+
+## Related work
+
+| Project | Exit / liquidity mechanism | How this project relates |
+|---------|----------------------------|--------------------------|
+| **Fractional v1** (fractional.art, Ethereum NFTs) | Holders vote a desired sale price; the reserve is the token-weighted average of those votes; a bid at the reserve starts an auction (7 days by default); after a sale, holders redeem tokens for the ETH. New votes had to fall within min/max factors of the current reserve ([0xKowloon](https://0xkowloon.substack.com/p/dissecting-the-fractional-protocol), [Fractional](https://medium.com/fractional-art/reserve-price-a-key-fractional-vault-property-to-understand-6dbaf476beb3)) | Closest design; ours follows the same reserve-and-auction model. We add a 50% quorum and per-block checkpoints against flash-loan votes, but do not implement the vote bounds |
+| **Tessera** (Fractional v2) | *Optimistic buyout*: a proposer offers a price; it is accepted after 4 days unless others reject it by buying the offered tokens at the proposed price ([Hunter, 2022](https://medium.com/@wlhunter00/5fe5c2c501bb)) | Alternative to voting: minority protection comes from a right to buy instead of a quorum |
+| **Zora Auction House** | Reserve auction; a bid in the last 15 minutes extends the auction by 15 minutes ([ourzora/auction-house](https://github.com/ourzora/auction-house)) | Source of our anti-sniping rule |
+| **RealT** (US real estate, Ethereum/Gnosis) | Each property is held by a separate series of an LLC, and its shares are ERC-20 tokens ([RealT](https://medium.com/realtplatform/introducing-realt-tokenizing-real-estate-on-ethereum-9b8a995dc3fe)); exit is by selling tokens on a secondary market, where a study of 58 properties found ownership changes about once a year ([Swinkels, 2023, *Financial Innovation*](https://doi.org/10.1186/s40854-022-00427-5)) | Shows both open problems: thin secondary-market liquidity, and off-chain risk. In 2026 RealT stopped almost all weekly payouts to token holders ([Michigan Public, Mar 2026](https://www.michiganpublic.org/social-justice/2026-03-20/the-model-no-longer-works-crypto-landlords-detroit-enterprise-is-crumbling)), which no on-chain mechanism could prevent |
+| **Lofty** (US real estate, Algorand) | Each property's deed is held by its own Wyoming DAO LLC ([Lofty, YC](https://www.ycombinator.com/launches/LGz-lofty-the-nasdaq-for-real-estate)); holders vote on decisions, including selling, by 60% supermajority ([Lofty FAQ](https://lofty-2.gitbook.io/faqs/faq/how-does-governance-work)) | Exit of the whole asset is a governance vote carried out off-chain by the manager; ours settles the sale and payment on-chain |
+
+The underlying problem, that fractions must be reassembled into the whole asset for it to be sold, is described
+as the *reconstitution problem* by [Paradigm (2021)](https://paradigm.xyz/2021/10/ricks).
+
+## Limitations and future work
+
+- **No vote bounds.** A majority can set a low reserve; minority owners are protected only by being able to outbid. Bounding how far a new vote can move the reserve (as Fractional v1 did) or adding an optimistic rejection window (as Tessera did) would close this.
+- **Equal-split gas cost.** Each first vote writes two checkpoints (~111-140k gas). A cheaper design could snapshot only when a buyout starts, at the cost of a weaker flash-loan defence.
+- **ETH only.** Bids and payouts are in ETH; stablecoin bids would need an ERC-20 payment path.
+- **One asset per vault**, and no income distribution (e.g. rent) while the asset is held.
+- **No link to the physical asset.** The ERC-721 stands in for a legal title; custody, legal enforceability and attestation are out of scope.
+- **Measurements are local.** Gas is measured on the Hardhat network; no mainnet gas prices or USD costs. The holdout model assumes equal shares, independent owners and a buyer willing to pay the reserve.
+
 ## Reproduce the measurements
 
 ```bash
@@ -141,6 +224,13 @@ python -m venv .venv
 pip install -r requirements.txt
 python scripts/plot_exit_cost.py
 python scripts/plot_buyout_vs_baseline.py
+
+# 3. Holdout simulation -> data/holdout_exit_probability.csv, figures/holdout_exit_probability.png
+python scripts/holdout_simulation.py
+
+# Optional: the notebook that walks through the simulation
+pip install jupyter
+jupyter notebook notebooks/holdout_simulation.ipynb
 ```
 
 The measurement is deterministic: accounts come from Hardhat's fixed development mnemonic, no random numbers are used, and auction time is advanced with `evm_increaseTime` rather than read from the clock, so gas figures are identical on every machine with the pinned versions. `data/gas_run_metadata.json` records the compiler, library versions and date of the run.
@@ -152,6 +242,8 @@ The measurement is deterministic: accounts come from Hardhat's fixed development
 | `data/buyout_exit_cost_vs_owners.csv` | BuyoutVault: the same exit via votes to quorum, auction and claims, for two share distributions (see below) |
 | `figures/exit_cost_vs_owners.png` | Plot of the baseline exit cost                                            |
 | `figures/buyout_vs_baseline_exit_cost.png` | Baseline vs BuyoutVault: gas before the buyer holds the asset, and owners who must act |
+| `data/holdout_exit_probability.csv` | Probability that the exit can happen, per number of owners N and share of unresponsive owners p; exact and Monte Carlo (seed 42, 100,000 trials) |
+| `figures/holdout_exit_probability.png` | Plot of the above (exact values)                                       |
 
 `buyout_exit_cost_vs_owners.csv` columns:
 
