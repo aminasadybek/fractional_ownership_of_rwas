@@ -48,6 +48,33 @@ npx hardhat coverage    # line/branch coverage report -> coverage/index.html
 and a reproducibility check that re-runs `scripts/measure_gas.js` and fails if the committed
 `data/*.csv` files change.
 
+## Contracts
+
+| Contract               | Role                                                                                          |
+|------------------------|-----------------------------------------------------------------------------------------------|
+| `AssetToken.sol`       | ERC-721 standing in for the on-chain title of one real-world asset                            |
+| `FractionalVault.sol`  | **Baseline.** Locks the asset, issues ERC-20 shares; exit only by collecting 100% of shares   |
+| `BuyoutVault.sol`      | **Prototype (exit/liquidity).** Same shares, plus a collective reserve price for a buyout      |
+
+### BuyoutVault: reserve-price voting
+
+Every holder may call `setReservePrice(price)` with the lowest price (in wei) at which they would sell the
+**whole** asset; `0` withdraws the vote. The vault's reserve is the share-weighted average of the votes:
+
+```
+reserve = sum(balance_i * price_i) / sum(balance_i)      over holders who voted
+```
+
+- **Quorum:** the reserve only counts once holders of at least 50% of the supply (`QUORUM_BPS`) have voted;
+  otherwise `buyoutReserve()` reverts with `NoQuorum`.
+- **Votes follow shares:** a vote is attached to the holder's address, and every transfer moves the weight
+  of the shares involved, so buying shares from a voter does not inherit their price.
+- **Flash-loan resistance:** both sums are checkpointed per block, and `buyoutReserve()` reads the
+  **previous** block (`reservePriceAt(block.number - 1)`). Shares borrowed and returned within one
+  transaction cannot move the price a buyout has to meet (see the `FlashVoter` test).
+
+The buyout auction that uses this reserve is added in the next step.
+
 ## Design notes
 
 - `FractionalVault` moves the asset with `safeTransferFrom` in both directions.
