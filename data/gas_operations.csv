@@ -7,3 +7,16 @@ fractionalize,134179
 transfer_shares_new_holder,51630
 transfer_shares_existing_holder,34530
 redeem,70122
+deploy_buyout_vault,1696526
+buyout_fractionalize,136566
+buyout_transfer_no_voters,56169
+set_reserve_price_first_vote,140110
+set_reserve_price_second_voter,111292
+set_reserve_price_change,94315
+buyout_transfer_between_voters,100910
+start_buyout,111899
+outbid,60497
+end_buyout,94705
+claim_first_holder,109434
+claim_last_holder,99834
+withdraw_refund,30104

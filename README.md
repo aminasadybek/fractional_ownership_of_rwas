@@ -135,20 +135,35 @@ Design choices:
 # 1. Gas measurements on the local Hardhat network -> data/*.csv, data/gas_run_metadata.json
 npx hardhat run scripts/measure_gas.js
 
-# 2. Figure -> figures/exit_cost_vs_owners.png
+# 2. Figures -> figures/*.png
 python -m venv .venv
 .venv\Scripts\activate          # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 python scripts/plot_exit_cost.py
+python scripts/plot_buyout_vs_baseline.py
 ```
 
-The measurement is deterministic: accounts come from Hardhat's fixed development mnemonic and no random numbers are used, so gas figures are identical on every machine with the pinned versions. `data/gas_run_metadata.json` records the compiler, library versions and date of the run.
+The measurement is deterministic: accounts come from Hardhat's fixed development mnemonic, no random numbers are used, and auction time is advanced with `evm_increaseTime` rather than read from the clock, so gas figures are identical on every machine with the pinned versions. `data/gas_run_metadata.json` records the compiler, library versions and date of the run.
 
 | Output                          | What it contains                                                            |
 |---------------------------------|-----------------------------------------------------------------------------|
-| `data/gas_operations.csv`       | Gas per single operation (deploy, fractionalize, transfer, redeem)          |
-| `data/exit_cost_vs_owners.csv`  | Gas for one buyer to re-collect all shares from N owners, then redeem       |
-| `figures/exit_cost_vs_owners.png` | Plot of the above                                                         |
+| `data/gas_operations.csv`       | Gas per single operation, for both vaults (deploy, fractionalize, transfer, redeem, votes, auction, claims) |
+| `data/exit_cost_vs_owners.csv`  | Baseline: gas for one buyer to re-collect all shares from N owners, then redeem |
+| `data/buyout_exit_cost_vs_owners.csv` | BuyoutVault: the same exit via votes to quorum, auction and claims, for two share distributions (see below) |
+| `figures/exit_cost_vs_owners.png` | Plot of the baseline exit cost                                            |
+| `figures/buyout_vs_baseline_exit_cost.png` | Baseline vs BuyoutVault: gas before the buyer holds the asset, and owners who must act |
+
+`buyout_exit_cost_vs_owners.csv` columns:
+
+| Column              | Meaning                                                                                   |
+|---------------------|-------------------------------------------------------------------------------------------|
+| `scenario`          | `equal`: shares split equally. `sponsor50`: one owner keeps 50%, the rest split equally   |
+| `voters_needed`     | Owners who voted before the 50% quorum was reached                                        |
+| `vote_gas_total`    | Gas of those votes                                                                        |
+| `start_gas`, `end_gas`, `buyer_gas` | The buyer's `startBuyout()`, `end()`, and their sum                       |
+| `critical_path_gas` | Votes + buyer: everything that must happen before the buyer holds the asset               |
+| `claim_gas_total`   | Every owner's `claim()` afterwards (each owner pays their own, whenever they like)          |
+| `total_gas`         | Critical path + claims                                                                    |
 
 ## License
 
