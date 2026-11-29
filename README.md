@@ -73,7 +73,33 @@ reserve = sum(balance_i * price_i) / sum(balance_i)      over holders who voted
   **previous** block (`reservePriceAt(block.number - 1)`). Shares borrowed and returned within one
   transaction cannot move the price a buyout has to meet (see the `FlashVoter` test).
 
-The buyout auction that uses this reserve is added in the next step.
+### BuyoutVault: the buyout auction
+
+```
+Active --startBuyout()--> Auction --(7 days pass) end()--> Sold --claim() per holder--> shares burned
+           (ETH >= reserve)      outbid() +5%, extends if <15 min left
+```
+
+| Function           | Who             | What it does                                                                                   |
+|--------------------|-----------------|------------------------------------------------------------------------------------------------|
+| `startBuyout()`    | anyone          | Sends ETH >= `buyoutReserve()`. Opens a 7-day auction and freezes voting.                       |
+| `outbid()`         | anyone          | Raises the bid by at least 5%. A bid in the last 15 minutes extends the deadline (anti-sniping). |
+| `withdrawRefund()` | outbid bidders  | Withdraws ETH from bids that were beaten.                                                      |
+| `end()`            | anyone          | After the deadline, sends the asset to the winner.                                             |
+| `claim()`          | each holder     | Burns all the caller's shares for `claimPool * shares / remaining supply` in ETH.               |
+
+Design choices:
+
+- **Holdouts cannot block the exit.** No step needs every holder to act. A holder who never shows up
+  simply finds their share of the price waiting in the vault.
+- **Pull payments.** Outbid bidders and holders withdraw their ETH themselves, so a bidder contract that
+  rejects ETH cannot make `outbid()` revert and stop others from bidding.
+- **`end()` uses `transferFrom`, not `safeTransferFrom`.** With a safe transfer, a winner contract that
+  rejects ERC-721 tokens could make `end()` revert forever and freeze every holder's ETH. Here a winner
+  that cannot handle the token only harms itself. (Contrast `FractionalVault.redeem()`, where the caller
+  is the receiver, so the safe check is used.)
+- **No rounding loss.** Each claim is computed against what is left, so the last claimer receives any
+  dust and the vault ends with exactly zero ETH.
 
 ## Design notes
 
