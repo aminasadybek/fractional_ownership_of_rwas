@@ -1,5 +1,7 @@
 # fractional_ownership_of_rwas
 
+[![test](https://github.com/aminasadybek/fractional_ownership_of_rwas/actions/workflows/test.yml/badge.svg)](https://github.com/aminasadybek/fractional_ownership_of_rwas/actions/workflows/test.yml)
+
 ## Topic
 
 Fractional ownership of RWAs. Design a contract for fractional ownership of a high-value asset. Research the novel problems like governance among fractional owners, exit/liquidity, dispute resolution and prototype a solution to one.
@@ -9,6 +11,7 @@ Fractional ownership of RWAs. Design a contract for fractional ownership of a hi
 | Folder       | What goes there                                                        |
 |--------------|------------------------------------------------------------------------|
 | `src/`       | Solidity contracts                                                     |
+| `src/mocks/` | Helper contracts used only by the tests                                |
 | `test/`      | Hardhat tests for the contracts                                        |
 | `scripts/`   | Scripts that produce every number and figure in the paper              |
 | `data/`      | Measurement outputs (CSV) written by the scripts                       |
@@ -36,7 +39,22 @@ npm ci
 ```bash
 npx hardhat compile
 npx hardhat test
+npx hardhat coverage    # line/branch coverage report -> coverage/index.html
 ```
+
+## Continuous integration
+
+`.github/workflows/test.yml` runs on every push and pull request: install, compile, test, coverage,
+and a reproducibility check that re-runs `scripts/measure_gas.js` and fails if the committed
+`data/*.csv` files change.
+
+## Design notes
+
+- `FractionalVault` moves the asset with `safeTransferFrom` in both directions.
+  On the way in, its `onERC721Received` hook accepts only the token that `fractionalize()` itself is pulling,
+  so an NFT sent to the vault directly (by mistake or to grief) is rejected instead of getting stuck.
+  On the way out, `redeem()` reverts if the redeemer is a contract that cannot receive ERC-721 tokens,
+  so the asset cannot end up locked in such a contract.
 
 ## Reproduce the measurements
 

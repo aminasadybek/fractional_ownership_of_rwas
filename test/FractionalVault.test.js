@@ -105,4 +105,58 @@ describe("FractionalVault", function () {
       await expect(vault.connect(alice).redeem()).to.be.revertedWithCustomError(vault, "WrongState");
     });
   });
+
+  describe("safe transfers (ERC-721 receiver hook)", function () {
+    it("rejects an NFT sent directly to the vault before fractionalize", async function () {
+      const { assetToken, vault, alice } = await loadFixture(deployFixture);
+
+      await expect(
+        assetToken
+          .connect(alice)
+          ["safeTransferFrom(address,address,uint256)"](alice.address, await vault.getAddress(), 0)
+      ).to.be.revertedWithCustomError(vault, "UnsolicitedTransfer");
+      expect(await assetToken.ownerOf(0)).to.equal(alice.address);
+    });
+
+    it("rejects a second NFT sent directly to an active vault", async function () {
+      const { assetToken, vault, issuer, alice } = await loadFixture(activeFixture);
+      await assetToken.connect(issuer).mint(alice.address); // asset #1
+
+      await expect(
+        assetToken
+          .connect(alice)
+          ["safeTransferFrom(address,address,uint256)"](alice.address, await vault.getAddress(), 1)
+      ).to.be.revertedWithCustomError(vault, "UnsolicitedTransfer");
+    });
+
+    it("rejects calls to onERC721Received that do not come from fractionalize", async function () {
+      const { vault, alice } = await loadFixture(activeFixture);
+
+      await expect(
+        vault.connect(alice).onERC721Received(alice.address, alice.address, 0, "0x")
+      ).to.be.revertedWithCustomError(vault, "UnsolicitedTransfer");
+    });
+
+    it("refuses to redeem to a contract that cannot receive ERC-721", async function () {
+      const { assetToken, vault, alice } = await loadFixture(activeFixture);
+      const holder = await (await ethers.getContractFactory("NonReceiverHolder")).deploy();
+      await vault.connect(alice).transfer(await holder.getAddress(), TOTAL_SHARES);
+
+      await expect(holder.redeem(await vault.getAddress()))
+        .to.be.revertedWithCustomError(assetToken, "ERC721InvalidReceiver")
+        .withArgs(await holder.getAddress());
+      // Nothing changed: the asset is still in the vault and the shares still exist.
+      expect(await assetToken.ownerOf(0)).to.equal(await vault.getAddress());
+      expect(await vault.state()).to.equal(1); // Active
+    });
+
+    it("redeems to a contract that implements IERC721Receiver", async function () {
+      const { assetToken, vault, alice } = await loadFixture(activeFixture);
+      const holder = await (await ethers.getContractFactory("ReceiverHolder")).deploy();
+      await vault.connect(alice).transfer(await holder.getAddress(), TOTAL_SHARES);
+
+      await holder.redeem(await vault.getAddress());
+      expect(await assetToken.ownerOf(0)).to.equal(await holder.getAddress());
+    });
+  });
 });

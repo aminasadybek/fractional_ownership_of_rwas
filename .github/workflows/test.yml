@@ -1,0 +1,35 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Compile
+        run: npx hardhat compile
+
+      - name: Test
+        run: npx hardhat test
+
+      - name: Coverage
+        run: npx hardhat coverage
+
+      # The README claims the gas numbers are deterministic. Re-run the
+      # measurement and fail if the committed CSVs no longer match.
+      - name: Check gas measurements are reproducible
+        run: |
+          npx hardhat run scripts/measure_gas.js
+          git diff --exit-code -- data/*.csv

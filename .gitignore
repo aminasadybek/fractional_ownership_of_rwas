@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Hardhat build outputs
+artifacts/
+cache/
+typechain-types/
+
+# Coverage reports (npx hardhat coverage)
+coverage/
+coverage.json
+
+# Python
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+
+# Local secrets / editor files
+.env
+.DS_Store
+.vscode/
+.idea/
